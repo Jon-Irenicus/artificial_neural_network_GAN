@@ -17,10 +17,11 @@ Notation
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 
 class Generator(nn.Module):
-    def __init__(self):
+    def __init__(self, latent_dim=64, num_classes=5):
         """Define the layers of the generator.
 
         The notebook creates the generator with `Generator()`, so every
@@ -30,7 +31,34 @@ class Generator(nn.Module):
         """
         super().__init__()
         # TODO: set self.latent_dim and define the layers
-        raise NotImplementedError("mymodel.py: Generator.__init__ is not implemented")
+        self.latent_dim = latent_dim
+        self.num_classes = num_classes   # the digits 0, 1, 2, 3, 4
+        self.layers = nn.Sequential(
+            nn.Linear(in_features=latent_dim + num_classes, out_features=256*4*4),
+            nn.Unflatten(1, (256, 4, 4)), nn.BatchNorm2d(256), nn.ReLU(),
+            nn.ConvTranspose2d(in_channels=256, out_channels=128, kernel_size=4, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(128), nn.ReLU(),
+            nn.ConvTranspose2d(in_channels=128, out_channels=64, kernel_size=4, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(64), nn.ReLU(),
+            nn.ConvTranspose2d(in_channels=64, out_channels=1, kernel_size=4, stride=2, padding=1, bias=True),
+            nn.Sigmoid()
+        )
+
+    def classes(self, z):
+        """Class (digit) of the image generated from each z.
+
+        The notebook calls the generator with z only, so the class is read
+        from z: it is the position of the largest of the first `num_classes`
+        values of z. For z ~ N(0, I) every class has the same probability,
+        and the same z always gives the same class.
+
+        Args:
+            z: latent variables, shape (B, latent_dim).
+
+        Returns:
+            classes, shape (B,), integers in 0 .. num_classes - 1.
+        """
+        return z[:, :self.num_classes].argmax(dim=1)
 
     def forward(self, z):
         """Generator: images G(z) generated from the latent variables z.
@@ -42,11 +70,13 @@ class Generator(nn.Module):
             generated images, shape (B, 1, 32, 32), values in [0, 1].
         """
         # TODO
-        raise NotImplementedError("mymodel.py: Generator.forward is not implemented")
+        # the class of z is given to the layers as a one-hot vector, next to z
+        onehot = F.one_hot(self.classes(z), self.num_classes).to(z.dtype)
+        return self.layers(torch.cat([z, onehot], dim=1))
 
 
 class Discriminator(nn.Module):
-    def __init__(self):
+    def __init__(self, num_classes=5):
         """Define the layers of the discriminator.
 
         The notebook creates the discriminator with `Discriminator()`, so
@@ -54,9 +84,19 @@ class Discriminator(nn.Module):
         """
         super().__init__()
         # TODO: define the layers
-        raise NotImplementedError("mymodel.py: Discriminator.__init__ is not implemented")
+        # No normalization layer: the discriminator is kept from memorizing the
+        # 500 training images by the augmentation in mytrain.py instead.
+        self.features = nn.Sequential(
+            nn.Conv2d(in_channels=1, out_channels=64, kernel_size=3, stride=2, padding=1), nn.LeakyReLU(0.2),
+            nn.Conv2d(in_channels=64, out_channels=128, kernel_size=3, stride=2, padding=1), nn.LeakyReLU(0.2),
+            nn.Conv2d(in_channels=128, out_channels=256, kernel_size=3, stride=2, padding=1), nn.LeakyReLU(0.2),
+        )
+        # logit of "real or generated", and one more term per class that is
+        # added when the class of the image is given (projection discriminator)
+        self.logit = nn.Conv2d(in_channels=256, out_channels=1, kernel_size=4, stride=1)
+        self.class_logit = nn.Conv2d(in_channels=256, out_channels=num_classes, kernel_size=4, stride=1)
 
-    def forward(self, x):
+    def forward(self, x, y=None):
         """Discriminator: one logit per image.
 
         The logit is a real number: do not apply a sigmoid at the end. The
@@ -64,9 +104,16 @@ class Discriminator(nn.Module):
 
         Args:
             x: real or generated images, shape (B, 1, 32, 32), values in [0, 1].
+            y: optional classes of the images, shape (B,), integers. With y,
+               the logit says whether x is a real image of the class y.
+               The notebook calls the discriminator without y.
 
         Returns:
             logits, shape (B,).
         """
         # TODO
-        raise NotImplementedError("mymodel.py: Discriminator.forward is not implemented")
+        h = self.features(x)
+        logits = self.logit(h).view(-1)
+        if y is not None:
+            logits = logits + self.class_logit(h).flatten(1).gather(1, y.view(-1, 1)).view(-1)
+        return logits

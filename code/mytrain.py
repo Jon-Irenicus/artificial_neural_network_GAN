@@ -10,8 +10,83 @@ Notation
     D(.)        : sigmoid(logit), the probability that an image is real
 """
 
+import math
+from pathlib import Path
+
 import torch
 import torch.nn.functional as F
+
+# Classes (digits 0..4) of the training images, in the order of the images of
+# get_dataset("train"). The dataset gives the images only; the data file also
+# holds their labels.
+_TRAIN_LABELS = torch.load(Path(__file__).resolve().parent.parent / "data" / "mnist_train.pt",
+                           weights_only=True)["labels"]
+
+
+def labels_of(x, train_images):
+    """Classes of the real images of a batch.
+
+    The batches come shuffled and without labels: each image is looked up
+    among the training images, and its label is read at that position.
+
+    Args:
+        x:            real images of a batch, shape (B, 1, 32, 32), not augmented.
+        train_images: all the training images, shape (N, 1, 32, 32).
+
+    Returns:
+        classes, shape (B,), integers in 0..4.
+    """
+    index = torch.cdist(x.flatten(1), train_images.flatten(1)).argmin(dim=1)
+    return _TRAIN_LABELS[index]
+
+
+def augment(x, shift=2.0, rotate=10.0, shear=0.15, scale=0.10, elastic=1.0):
+    """Random small deformation of each image of a batch, as handwriting varies.
+
+    Every image gets its own deformation: a shift, a rotation, a slant, a
+    change of width and of height, and an elastic distortion (a smooth random
+    displacement of the pixels). There is no flip and no large rotation: they
+    would turn a digit into something that is not a digit. The background of
+    the digits is 0, so the pixels that come from outside the image are 0.
+
+    The output is differentiable in x: applied to G(z), it lets the gradient
+    of the discriminator reach the generator.
+
+    Args:
+        x:       images, shape (B, 1, 32, 32), values in [0, 1].
+        shift:   largest shift, in pixels.
+        rotate:  largest rotation, in degrees.
+        shear:   largest slant (tangent of the angle).
+        scale:   largest relative change of the width and of the height.
+        elastic: standard deviation of the elastic displacement, in pixels.
+
+    Returns:
+        deformed images, same shape as x, values in [0, 1].
+    """
+    b, _, h, w = x.shape
+
+    def uniform(limit):
+        return (torch.rand(b, device=x.device) * 2 - 1) * limit
+
+    angle, slant = uniform(math.radians(rotate)), uniform(shear)
+    inv_sx, inv_sy = 1 / (1 + uniform(scale)), 1 / (1 + uniform(scale))
+    cos, sin = torch.cos(angle), torch.sin(angle)
+
+    # Where each output pixel is read in the input: rotation @ slant @ scaling,
+    # then the shift. Coordinates go from -1 to 1, so one pixel is 2 / w.
+    theta = torch.stack([
+        torch.stack([cos * inv_sx, (cos * slant - sin) * inv_sy, uniform(2 * shift / w)], dim=1),
+        torch.stack([sin * inv_sx, (sin * slant + cos) * inv_sy, uniform(2 * shift / h)], dim=1),
+    ], dim=1)
+    grid = F.affine_grid(theta, list(x.shape), align_corners=False)
+
+    # Elastic distortion: random displacements at 4 x 4 control points,
+    # interpolated smoothly to every pixel.
+    field = torch.randn(b, 2, 4, 4, device=x.device) * elastic
+    field = F.interpolate(field, size=(h, w), mode="bicubic", align_corners=False)
+    grid = grid + field.permute(0, 2, 3, 1) * (2 / w)
+
+    return F.grid_sample(x, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
 
 
 def discriminator_loss(real_logits, fake_logits):
@@ -35,7 +110,8 @@ def discriminator_loss(real_logits, fake_logits):
         loss_d: a scalar tensor.
     """
     # TODO
-    raise NotImplementedError("mytrain.py: discriminator_loss is not implemented")
+    loss_d = F.binary_cross_entropy_with_logits(real_logits, torch.ones_like(real_logits)) + F.binary_cross_entropy_with_logits(fake_logits, torch.zeros_like(fake_logits))
+    return loss_d
 
 
 def generator_loss(fake_logits):
@@ -54,7 +130,8 @@ def generator_loss(fake_logits):
         loss_g: a scalar tensor.
     """
     # TODO
-    raise NotImplementedError("mytrain.py: generator_loss is not implemented")
+    loss_g = F.binary_cross_entropy_with_logits(fake_logits, torch.ones_like(fake_logits))
+    return loss_g
 
 
 def train_one_epoch(generator, discriminator, optimizer_g, optimizer_d, dataloader, device):
@@ -92,4 +169,48 @@ def train_one_epoch(generator, discriminator, optimizer_g, optimizer_d, dataload
             d_fake : D(G(z)), probability given to the generated images (step 2)
     """
     # TODO
-    raise NotImplementedError("mytrain.py: train_one_epoch is not implemented")
+    generator.train()
+    discriminator.train()
+
+    sums = {"loss_d": 0.0, "loss_g": 0.0, "d_real": 0.0, "d_fake": 0.0}
+    n = 0
+
+    train_images = dataloader.dataset.images   # 레이블을 찾기 위한 전체 학습 이미지
+
+    for x in dataloader:
+        # 1. 데이터 준비 + 가짜 이미지 생성
+        y_real = labels_of(x, train_images).to(device)   # 실제 이미지의 숫자 클래스
+        x = x.to(device)
+        b = x.size(0)
+        z = torch.randn(b, generator.latent_dim, device=device)
+        y_fake = generator.classes(z)                    # G가 z에서 정한 클래스
+        fake = generator(z)
+
+        # 2. 판별자 업데이트
+        # 실제·생성 이미지 모두 증강한 뒤 D에 넣는다: D가 500장을 외우기 어렵게 한다.
+        # 실제 이미지만 증강하면 G가 증강된 모양까지 따라 배우므로 양쪽에 똑같이 건다.
+        # D는 이미지와 클래스를 함께 받아 "그 클래스의 실제 이미지인가"를 판별한다.
+        real_logits = discriminator(augment(x), y_real)
+        fake_logits = discriminator(augment(fake.detach()), y_fake)   # G로 기울기가 가지 않게 끊기
+        loss_d = discriminator_loss(real_logits, fake_logits)
+
+        optimizer_d.zero_grad()
+        loss_d.backward()
+        optimizer_d.step()
+
+        # 3. 생성자 업데이트 (업데이트된 D로 다시 판별)
+        fake_logits_g = discriminator(augment(fake), y_fake)   # detach 하지 않음: 증강을 거쳐 G까지 기울기 전달
+        loss_g = generator_loss(fake_logits_g)
+
+        optimizer_g.zero_grad()
+        loss_g.backward()
+        optimizer_g.step()
+
+        # 이미지 단위 평균을 위해 배치 크기를 곱해서 누적
+        sums["loss_d"] += loss_d.item() * b
+        sums["loss_g"] += loss_g.item() * b
+        sums["d_real"] += torch.sigmoid(real_logits).sum().item()
+        sums["d_fake"] += torch.sigmoid(fake_logits).sum().item()
+        n += b
+
+    return {k: v / n for k, v in sums.items()}
