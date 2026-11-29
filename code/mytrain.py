@@ -40,7 +40,7 @@ def labels_of(x, train_images):
     return _TRAIN_LABELS[index]
 
 
-def augment(x, shift=2.0, rotate=10.0, shear=0.15, scale=0.10, elastic=1.0):
+def augment(x, shift=2.0, rotate=10.0, shear=0.15, scale=0.1, elastic=1.0):
     """Random small deformation of each image of a batch, as handwriting varies.
 
     Every image gets its own deformation: a shift, a rotation, a slant, a
@@ -205,6 +205,7 @@ def train_one_epoch(generator, discriminator, optimizer_g, optimizer_d, dataload
         optimizer_g.zero_grad()
         loss_g.backward()
         optimizer_g.step()
+        generator.update_ema()   # 평가 때 쓰는 G의 평균 가중치(EMA) 갱신: 학습 자체는 바꾸지 않는다
 
         # 이미지 단위 평균을 위해 배치 크기를 곱해서 누적
         sums["loss_d"] += loss_d.item() * b

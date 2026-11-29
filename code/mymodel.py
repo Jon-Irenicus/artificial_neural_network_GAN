@@ -21,7 +21,7 @@ import torch.nn.functional as F
 
 
 class Generator(nn.Module):
-    def __init__(self, latent_dim=64, num_classes=5):
+    def __init__(self, latent_dim=64, num_classes=5, ema_decay=0.999):
         """Define the layers of the generator.
 
         The notebook creates the generator with `Generator()`, so every
@@ -43,6 +43,39 @@ class Generator(nn.Module):
             nn.ConvTranspose2d(in_channels=64, out_channels=1, kernel_size=4, stride=2, padding=1, bias=True),
             nn.Sigmoid()
         )
+
+        # Exponential moving average (EMA) of the weights and of the BatchNorm
+        # statistics of `layers` over the training steps. The weights of a GAN
+        # keep moving around during the training; their average generates
+        # better images. In evaluation mode the generator uses the average.
+        # The averages are buffers: they are saved with the model, but they
+        # are not parameters, so the optimizer does not update them.
+        self.ema_decay = ema_decay
+        self.register_buffer("ema_updates", torch.zeros((), dtype=torch.long))
+        for name, tensor in self.layers.state_dict().items():
+            self.register_buffer(self._ema_name(name), tensor.clone())
+
+    @staticmethod
+    def _ema_name(name):
+        return "ema_" + name.replace(".", "_")   # the name of a buffer cannot contain "."
+
+    @torch.no_grad()
+    def update_ema(self):
+        """Move the averages towards the current values of `layers`.
+
+        To call after every update of the generator (see mytrain.py).
+        During the first steps the averages follow the weights closely, so
+        that they do not keep the random initial weights.
+        """
+        updates = self.ema_updates.item()
+        decay = min(self.ema_decay, (1 + updates) / (10 + updates))
+        self.ema_updates += 1
+        for name, tensor in self.layers.state_dict().items():
+            average = getattr(self, self._ema_name(name))
+            if tensor.is_floating_point():
+                average.lerp_(tensor, 1 - decay)
+            else:
+                average.copy_(tensor)            # counter of BatchNorm
 
     def classes(self, z):
         """Class (digit) of the image generated from each z.
@@ -72,7 +105,12 @@ class Generator(nn.Module):
         # TODO
         # the class of z is given to the layers as a one-hot vector, next to z
         onehot = F.one_hot(self.classes(z), self.num_classes).to(z.dtype)
-        return self.layers(torch.cat([z, onehot], dim=1))
+        inputs = torch.cat([z, onehot], dim=1)
+        if self.training:
+            return self.layers(inputs)
+        # evaluation mode: the same layers, computed with the averaged weights
+        average = {name: getattr(self, self._ema_name(name)) for name in self.layers.state_dict()}
+        return torch.func.functional_call(self.layers, average, (inputs,))
 
 
 class Discriminator(nn.Module):
