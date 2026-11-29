@@ -89,6 +89,13 @@ def augment(x, shift=2.0, rotate=10.0, shear=0.15, scale=0.1, elastic=1.0):
     return F.grid_sample(x, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
 
 
+# Variation given to the real images only, so that the generator learns it as
+# part of the data: a small rotation, a slant and a weak elastic distortion,
+# which resemble the variation between handwritings. No shift and no change
+# of size. Set to None to train on the training images as they are.
+REAL_VARIATION = None
+
+
 def discriminator_loss(real_logits, fake_logits):
     """Loss of the discriminator for a batch.
 
@@ -181,6 +188,11 @@ def train_one_epoch(generator, discriminator, optimizer_g, optimizer_d, dataload
         # 1. 데이터 준비 + 가짜 이미지 생성
         y_real = labels_of(x, train_images).to(device)   # 실제 이미지의 숫자 클래스
         x = x.to(device)
+        if REAL_VARIATION is not None:
+            # 실제 이미지에만 거는 약한 변형: 생성 이미지에는 걸지 않으므로 G가 이 변형까지
+            # 실제 데이터로 배운다 (500장의 필체를 조금 넓히는 효과). 아래의 augment와는 역할이 다르다.
+            with torch.no_grad():
+                x = augment(x, **REAL_VARIATION)
         b = x.size(0)
         z = torch.randn(b, generator.latent_dim, device=device)
         y_fake = generator.classes(z)                    # G가 z에서 정한 클래스
@@ -188,7 +200,7 @@ def train_one_epoch(generator, discriminator, optimizer_g, optimizer_d, dataload
 
         # 2. 판별자 업데이트
         # 실제·생성 이미지 모두 증강한 뒤 D에 넣는다: D가 500장을 외우기 어렵게 한다.
-        # 실제 이미지만 증강하면 G가 증강된 모양까지 따라 배우므로 양쪽에 똑같이 건다.
+        # 이 강한 증강은 G가 따라 배우면 안 되므로 양쪽에 똑같이 건다.
         # D는 이미지와 클래스를 함께 받아 "그 클래스의 실제 이미지인가"를 판별한다.
         real_logits = discriminator(augment(x), y_real)
         fake_logits = discriminator(augment(fake.detach()), y_fake)   # G로 기울기가 가지 않게 끊기

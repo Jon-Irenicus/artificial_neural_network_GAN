@@ -7,7 +7,7 @@ import torch
 
 # Used by the notebook. The values below are only a starting point.
 BATCH_SIZE = 64     # number of images in a mini-batch
-NUM_EPOCHS = 2000    # number of passes over the training data
+NUM_EPOCHS = 4000    # number of passes over the training data
 
 
 def get_optimizers(generator, discriminator):
